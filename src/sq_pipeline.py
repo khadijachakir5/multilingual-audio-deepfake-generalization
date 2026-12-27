@@ -1,667 +1,1561 @@
+
+import hashlib
+import json
+from itertools import islice, permutations
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.stats import kruskal, mannwhitneyu
+from scipy.stats import kruskal, mannwhitneyu, rankdata
 from sklearn.decomposition import PCA
 from sklearn.metrics import roc_auc_score
-from statsmodels.stats.multitest import multipletests
-from tqdm import tqdm
 
-from .classifiers import (SEEDS, N_BOOTSTRAP, _fold, _rf, _multiseed, _eer,
-                          _fit_preprocessor, _apply_preprocessor)
-from .common import _stable_seed, _fmt, cprint, get_logger
-from .stats_geometry import (_cohen, _hellinger, _srh_fake, _srh_classwise,
-                              _bootstrap_eta2_ratio, _interaction_test,
-                              bh_correct_interactions)
+from .classifiers import (
+    SEEDS,
+    _fold,
+    _rf,
+    _multiseed,
+    _eer,
+    _fit_preprocessor,
+    _apply_preprocessor,
+    _summarize_protocol_auc,
+)
+
+from .common import _stable_seed, cprint, get_logger
+
+from .stats_geometry import (
+    _cohen,
+    _hellinger,
+    _srh_fake,
+    _srh_classwise,
+    _interaction_test,
+    bh_correct_interactions,
+)
 
 try:
     import shap as shap_lib
-    SHAP_AVAILABLE = True
 except ImportError:
-    SHAP_AVAILABLE = False
+    shap_lib = None
 
 logger = get_logger("pipeline")
 
-MIN_SAMPLES_KW = 20
 ALPHA = 0.05
+MIN_SAMPLES_KW = 20
+MIN_SAMPLES_GEOMETRY = 5
+
+SHAP_MAX_SAMPLES = 300
+SHAP_MIN_STRATUM = 20
+
+CACHE_VERSION = "geometry_diagnostic_2026_v1"
+
+
+def _table_path(directory, name):
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / name
+
+
+def _write_csv(data, path):
+    tmp = path.with_name(path.name + ".tmp")
+    data.to_csv(tmp, index=False)
+    tmp.replace(path)
 
 
 def _project_pc1(X_fit, X_apply=None):
-\
-\
-\
-\
-\
-\
-
     X_fit = np.asarray(X_fit, dtype=float)
-    X_apply = X_fit if X_apply is None else np.asarray(X_apply, dtype=float)
+
+    X_apply = (
+        X_fit if X_apply is None
+        else np.asarray(X_apply, dtype=float)
+    )
+
     state = _fit_preprocessor(X_fit)
+
     Z_fit = _apply_preprocessor(X_fit, state)
     Z_apply = _apply_preprocessor(X_apply, state)
 
     if Z_fit.shape[1] == 1:
-        return Z_apply[:, 0].astype(float), 1.0
-    pca = PCA(n_components=1, random_state=SEEDS[0])
+
+        variance = (
+            1.0 if np.var(Z_fit[:, 0]) > 0
+            else np.nan
+        )
+
+        return Z_apply[:, 0], variance
+
+    pca = PCA(
+        n_components=1,
+        random_state=SEEDS[0]
+    )
+
     pca.fit(Z_fit)
-    return pca.transform(Z_apply).ravel(), float(pca.explained_variance_ratio_[0])
+
+    return (
+        pca.transform(Z_apply).ravel(),
+        float(pca.explained_variance_ratio_[0])
+    )
 
 
-def _add_seed_columns(row, result, prefix="rf"):
+def _global_projection(df, cols):
 
-    for metric in result.get("seed_metrics", []):
+    scores, variance = _project_pc1(
+        df[cols].values.astype(float)
+    )
+
+    labels = df["label"].values
+
+    d = _cohen(
+        scores[labels == 1],
+        scores[labels == 0]
+    )
+
+    if np.isfinite(d) and d < 0:
+        scores = -scores
+        d = -d
+
+    return scores, variance, d
+
+
+def sq1(
+    df,
+    families,
+    tables_dir,
+    languages,
+    out_name="SQ1_representation_space.csv"
+):
+    path = _table_path(tables_dir, out_name)
+
+    lb = df["label"].values
+    la = df["language"].values
+
+    generator_col = (
+        "model_name" if "model_name" in df
+        else "generator"
+    )
+
+    if generator_col not in df:
+        raise ValueError(
+            "Missing synthesis-system identifier."
+        )
+
+    ge = df[generator_col].astype(str).values
+
+    fake = lb == 1
+    systems = pd.unique(ge[fake])
+    multi = len(systems) > 1
+
+    records = []
+
+    for fam, cols in families.items():
+
+        X = df[cols].values.astype(float)
+
+        sc, var_global, d_global = _global_projection(
+            df, cols
+        )
+
+        hbl = {}
+        dbl = {}
+
+        for lang in languages:
+
+            mf = fake & (la == lang)
+            mr = (lb == 0) & (la == lang)
+
+            if min(mf.sum(), mr.sum()) >= MIN_SAMPLES_GEOMETRY:
+
+                hbl[lang] = _hellinger(
+                    sc[mf], sc[mr]
+                )
+
+                dbl[lang] = _cohen(
+                    sc[mf], sc[mr]
+                )
+
+            else:
+                hbl[lang] = np.nan
+                dbl[lang] = np.nan
+
+        hv = np.asarray(
+            list(hbl.values()), dtype=float
+        )
+
+        hv = hv[np.isfinite(hv)]
+
+        hm = float(hv.mean()) if len(hv) else np.nan
+
+        hc = (
+            float(hv.std() / hm)
+            if np.isfinite(hm) and hm > 0
+            else np.nan
+        )
+
+        dv = np.asarray(
+            list(dbl.values()), dtype=float
+        )
+
+        valid_d = np.isfinite(dv)
+
+        if multi:
+
+            sc_fake, var_fake = _project_pc1(X[fake])
+
+            sr = _srh_fake(
+                sc_fake,
+                la[fake],
+                ge[fake]
+            )
+
+            nonadd = _interaction_test(
+                sc_fake,
+                la[fake],
+                ge[fake]
+            )
+
+            cw = {
+                "eta2_real": np.nan,
+                "eta2_fake": np.nan,
+                "ratio_fr": np.nan,
+            }
+
+        else:
+
+            var_fake = np.nan
+
+            sr = {
+                "eta2_lang": np.nan,
+                "eta2_system": np.nan,
+                "eta2_cell": np.nan,
+                "eta2_system_within_lang": np.nan,
+                "n_obs": int(fake.sum()),
+                "n_languages": len(np.unique(la[fake])),
+                "n_systems": len(systems),
+                "n_cells": np.nan,
+            }
+
+            nonadd = {
+                "eta2_nonadd": np.nan,
+                "p_nonadd": np.nan,
+                "n_obs": 0,
+                "n_languages": 0,
+                "n_systems": 0,
+                "n_cells": 0,
+                "df_nonadd": 0,
+            }
+
+            cw = _srh_classwise(sc, la, lb)
+
+        row = {
+            "family": fam,
+            "n_features": len(cols),
+            "generator_factor": generator_col,
+            "preprocessing": "median+conditional_log1p+zscore",
+            "projection_H_d": "PC1_global",
+            "projection_eta2": (
+                "PC1_fake" if multi else "PC1_global"
+            ),
+            "pc1_var_global": var_global,
+            "pc1_var_fake": var_fake,
+            "H_mean": hm,
+            "H_cv": hc,
+            "cohens_d": d_global,
+            "n_languages_H": len(hv),
+            "n_languages_d": int(valid_d.sum()),
+            "n_direction_reversals": (
+                int(np.sum(dv[valid_d] < 0))
+                if np.isfinite(d_global) and d_global > 0
+                else np.nan
+            ),
+            **sr,
+            **cw,
+            "eta2_nonadd": nonadd["eta2_nonadd"],
+            "p_nonadd_raw": nonadd["p_nonadd"],
+            "nonadd_n_obs": nonadd["n_obs"],
+            "nonadd_n_languages": nonadd["n_languages"],
+            "nonadd_n_systems": nonadd["n_systems"],
+            "nonadd_n_cells": nonadd["n_cells"],
+            "nonadd_df": nonadd["df_nonadd"],
+        }
+
+        row.update({
+            f"H_{lang}": value
+            for lang, value in hbl.items()
+        })
+
+        row.update({
+            f"d_{lang}": value
+            for lang, value in dbl.items()
+        })
+
+        records.append(row)
+
+        cprint(
+            f"SQ1 {fam}: H={hm:.4f}, "
+            f"d={d_global:.4f}"
+        )
+
+    result = pd.DataFrame(records)
+
+    result["p_nonadd_bh"] = bh_correct_interactions(
+        result["p_nonadd_raw"]
+    )
+
+    result = result.sort_values(
+        "H_mean", ascending=False
+    )
+
+    _write_csv(result, path)
+
+    return result
+
+
+def _kw_by_class(
+    scores,
+    labels,
+    languages,
+    selected_languages,
+    cv
+):
+    groups = []
+
+    for lang in selected_languages:
+
+        g = scores[
+            (labels == cv) & (languages == lang)
+        ]
+
+        g = g[np.isfinite(g)]
+
+        if len(g) >= MIN_SAMPLES_KW:
+            groups.append(g)
+
+    n_groups = len(groups)
+    n = sum(map(len, groups))
+
+    if n_groups < 2:
+        return np.nan, np.nan, n_groups, n
+
+    try:
+        h, p = kruskal(*groups)
+
+    except ValueError:
+        return np.nan, np.nan, n_groups, n
+
+    return (
+        float(p),
+        float(h / (n - 1)),
+        n_groups,
+        n
+    )
+
+
+def sq2(
+    df,
+    families,
+    tables_dir,
+    languages,
+    out_name="SQ2_invariance.csv"
+):
+    path = _table_path(tables_dir, out_name)
+
+    lb = df["label"].values
+    la = df["language"].values
+
+    records = []
+
+    for fam, cols in families.items():
+
+        sc, variance, _ = _global_projection(
+            df, cols
+        )
+
+        a = sc[(lb == 1) & np.isfinite(sc)]
+        b = sc[(lb == 0) & np.isfinite(sc)]
+
+        if min(len(a), len(b)) >= 2:
+
+            u, pmw = mannwhitneyu(
+                a,
+                b,
+                alternative="two-sided"
+            )
+
+            rb = abs(
+                1 - 2 * u / (len(a) * len(b))
+            )
+
+        else:
+            pmw = rb = np.nan
+
+        pkf, ef, nkf, nf = _kw_by_class(
+            sc, lb, la, languages, 1
+        )
+
+        pkr, er, nkr, nr = _kw_by_class(
+            sc, lb, la, languages, 0
+        )
+
+        records.append({
+            "family": fam,
+            "projection": "PC1_global",
+            "preprocessing": "median+conditional_log1p+zscore",
+            "pc1_variance_ratio": variance,
+            "rb": rb,
+            "p_mw_raw": pmw,
+            "p_kwf_raw": pkf,
+            "p_kwr_raw": pkr,
+            "eta2_kw_fake": ef,
+            "eta2_kw_real": er,
+            "n_groups_kwf": nkf,
+            "n_groups_kwr": nkr,
+            "n_obs_kwf": nf,
+            "n_obs_kwr": nr,
+        })
+
+    result = pd.DataFrame(records)
+
+    for raw, corrected in [
+        ("p_mw_raw", "p_mw_corrected"),
+        ("p_kwf_raw", "p_kwf_corrected"),
+        ("p_kwr_raw", "p_kwr_corrected"),
+    ]:
+
+        result[corrected] = bh_correct_interactions(
+            result[raw]
+        )
+
+    result["discriminative"] = (
+        result["p_mw_corrected"] < ALPHA
+    )
+
+    result["stable_fake"] = (
+        (result["p_kwf_corrected"] >= ALPHA)
+        & (result["n_groups_kwf"] >= 2)
+    )
+
+    result["stable_real"] = (
+        (result["p_kwr_corrected"] >= ALPHA)
+        & (result["n_groups_kwr"] >= 2)
+    )
+
+    result["language_independent"] = (
+        result["discriminative"]
+        & result["stable_fake"]
+        & result["stable_real"]
+    )
+
+    _write_csv(result, path)
+
+    return result
+
+
+def _analysis_key(
+    df,
+    families,
+    protocol,
+    held_values,
+    extra=None
+):
+    cols = list(dict.fromkeys(
+        ["label", "language"]
+        + [
+            c for c in (
+                "filepath",
+                "generator",
+                "model_name"
+            )
+            if c in df
+        ]
+        + [
+            c for cs in families.values()
+            for c in cs
+        ]
+    ))
+
+    metadata = {
+        "version": CACHE_VERSION,
+        "protocol": protocol,
+        "held_values": [
+            str(h) for h in held_values
+        ],
+        "families": [
+            (f, list(cs))
+            for f, cs in families.items()
+        ],
+        "seeds": SEEDS,
+        "extra": extra,
+        "columns": cols,
+    }
+
+    digest = hashlib.sha256(
+        json.dumps(
+            metadata, sort_keys=True
+        ).encode()
+    )
+
+    digest.update(
+        pd.util.hash_pandas_object(
+            df[cols],
+            index=False
+        ).to_numpy(
+            dtype=np.uint64
+        ).tobytes()
+    )
+
+    return digest.hexdigest()
+
+
+def _load_checkpoint(path, key):
+
+    if not path.exists():
+        return []
+
+    saved = pd.read_pickle(path)
+
+    if (
+        not isinstance(saved, dict)
+        or saved.get("key") != key
+    ):
+
+        logger.warning(
+            f"Checkpoint not compatible: {path.name}"
+        )
+
+        return []
+
+    return saved["records"]
+
+
+def _save_checkpoint(path, key, records):
+
+    tmp = path.with_name(path.name + ".tmp")
+
+    pd.to_pickle({
+        "key": key,
+        "records": records
+    }, tmp)
+
+    tmp.replace(path)
+
+
+def _models(df, model_name_col="model_name"):
+
+    if model_name_col not in df:
+        raise ValueError(
+            "LOGO requires the synthesis-system identifier."
+        )
+
+    values = df.loc[
+        df["label"] == 1,
+        model_name_col
+    ]
+
+    if (
+        values.isna().any()
+        or values.astype(str).isin(
+            ["", "real", "unknown"]
+        ).any()
+    ):
+
+        raise ValueError(
+            "Invalid synthetic system identifier."
+        )
+
+    return sorted(values.unique().tolist())
+
+
+def _split_fold(
+    df,
+    held,
+    protocol,
+    model_name_col="model_name"
+):
+    seed = _stable_seed(held)
+
+    if protocol == "LOLO":
+
+        mask = df["language"] == held
+
+        dtr = df.loc[~mask].copy()
+        dte = df.loc[mask].copy()
+
+    elif protocol == "LOGO":
+
+        real = df.loc[df["label"] == 0].copy()
+        fake = df.loc[df["label"] == 1].copy()
+
+        dtef = fake.loc[
+            fake[model_name_col] == held
+        ]
+
+        dtrf = fake.loc[
+            fake[model_name_col] != held
+        ]
+
+        n = min(len(dtef), len(real))
+
+        rte = (
+            real.sample(
+                n=n,
+                random_state=seed
+            )
+            if len(real) >= len(dtef)
+            else real
+        )
+
+        rtr = real.drop(rte.index)
+
+        dtr = pd.concat(
+            [dtrf, rtr],
+            ignore_index=True
+        )
+
+        dte = pd.concat(
+            [dtef, rte],
+            ignore_index=True
+        )
+
+    else:
+
+        raise ValueError(
+            f"Unsupported protocol: {protocol}"
+        )
+
+    if (
+        set(dtr["label"].unique()) != {0, 1}
+        or set(dte["label"].unique()) != {0, 1}
+    ):
+
+        raise ValueError(
+            f"Invalid binary partition for {protocol}: {held}"
+        )
+
+    return dtr, dte, seed
+
+
+def _add_seed_columns(
+    row,
+    result,
+    prefix="rf"
+):
+    for metric in result["seed_metrics"]:
+
         seed = int(metric["seed"])
+
         row[f"auc_{prefix}_seed_{seed}"] = metric["auc"]
         row[f"eer_{prefix}_seed_{seed}"] = metric["eer"]
+
     return row
 
 
-def _write_protocol_summary(dout, tables_dir, out_name):
-\
-\
-\
-\
-\
+def _write_protocol_summary(
+    dout,
+    tables_dir,
+    out_name
+):
+    records = []
 
-    if dout is None or len(dout) == 0:
-        return None
-    seed_cols = [f"auc_rf_seed_{s}" for s in SEEDS if f"auc_rf_seed_{s}" in dout.columns]
-    recs = []
-    for fam, sub in dout.groupby("family", sort=False):
-        macro_by_seed = [float(sub[c].mean()) for c in seed_cols if sub[c].notna().any()]
-        if macro_by_seed:
-            arr = np.asarray(macro_by_seed, dtype=float)
-            rng = np.random.default_rng(SEEDS[0])
-            boot = rng.choice(arr, (N_BOOTSTRAP, len(arr)), replace=True).mean(axis=1)
-            auc = float(arr.mean())
-            ci_lo, ci_hi = np.percentile(boot, [2.5, 97.5]).astype(float)
-        else:
-            auc = float(sub["auc_rf"].mean())
-            ci_lo = ci_hi = np.nan
-        rec = {
-            "protocol": str(sub["protocol"].iloc[0]),
-            "family": fam,
-            "n_held_out": int(sub["held_out"].nunique()),
-            "auc_rf": auc,
-            "ci_lo_rf": float(ci_lo),
-            "ci_hi_rf": float(ci_hi),
-            "eer_rf": float(sub["eer_rf"].mean()),
-        }
-        for s in SEEDS:
-            c = f"auc_rf_seed_{s}"
-            if c in sub.columns:
-                rec[f"macro_auc_seed_{s}"] = float(sub[c].mean())
-        recs.append(rec)
-    summary = pd.DataFrame(recs).sort_values("auc_rf", ascending=False)
-    stem = Path(out_name).stem
-    summary.to_csv(Path(tables_dir) / f"{stem}_summary.csv", index=False)
-    return summary
+    for fam, sub in dout.groupby(
+        "family", sort=False
+    ):
 
+        if sub["held_out"].duplicated().any():
+            raise ValueError(
+                f"Duplicate held-out units: {fam}"
+            )
 
-def _write_shap_derived_outputs(dout, families, tables_dir, protocol):
+        auc_cols = [
+            f"auc_rf_seed_{s}" for s in SEEDS
+        ]
 
-    if dout is None or len(dout) == 0:
-        return dout
-    dout = dout.copy()
-    phi_cols = [f"phi_{fam}" for fam in families if f"phi_{fam}" in dout.columns]
-    denom = dout[phi_cols].sum(axis=1).replace(0, np.nan)
-    for fam in families:
-        pc = f"phi_{fam}"
-        if pc in dout.columns:
-            dout[f"share_{fam}"] = 100.0 * dout[pc] / denom
+        eer_cols = [
+            f"eer_rf_seed_{s}" for s in SEEDS
+        ]
 
-    share_cols = [f"share_{fam}" for fam in families if f"share_{fam}" in dout.columns]
-    macro = (dout.groupby(["protocol", "strata"], as_index=False)[share_cols]
-             .mean())
-    counts = (dout.groupby(["protocol", "strata"], as_index=False)
-              .agg(n_folds=("held_out", "nunique"), n_sampled=("n", "sum")))
-    macro = counts.merge(macro, on=["protocol", "strata"], how="left")
-    macro.to_csv(Path(tables_dir) / f"SQ4_shap_{protocol}_summary.csv", index=False)
-
-    drecs = []
-    for ho in dout["held_out"].unique():
-        sub = dout[dout["held_out"] == ho]
-        for err, ctrl in [("FP", "TN"), ("FN", "TP")]:
-            er = sub[sub["strata"] == err]
-            cr = sub[sub["strata"] == ctrl]
-            if len(er) == 0 or len(cr) == 0:
-                continue
-            rec = {"held_out": ho, "error_type": err,
-                   "n_error": int(er["n"].iloc[0]),
-                   "n_correct": int(cr["n"].iloc[0])}
-            for fam in families:
-                c = f"share_{fam}"
-                if c in dout.columns:
-                    rec[f"delta_share_{fam}"] = float(er[c].iloc[0] - cr[c].iloc[0])
-            drecs.append(rec)
-    if drecs:
-        pd.DataFrame(drecs).to_csv(
-            Path(tables_dir) / f"SQ4_delta_shap_{protocol}.csv", index=False)
-    return dout
-
-
-def sq1(df, families, tables_dir, languages, out_name="SQ1_representation_space.csv"):
-    out_file = Path(tables_dir) / out_name
-    if out_file.exists():
-        cached = pd.read_csv(out_file)
-        required = {"generator_factor", "preprocessing"}
-        if required.issubset(cached.columns):
-            logger.info(f"  SQ1 deja calcule -> {out_file.name}")
-            return cached
-        logger.warning(f"  SQ1 cache ancien ignore -> {out_file.name}")
-
-    logger.info("SQ1: Acoustic Space Geometry [dual-space]")
-    lb = df["label"].values
-    la = df["language"].values
-    generator_col = "model_name" if "model_name" in df.columns else "generator"
-    ge = (df[generator_col].fillna("unknown").astype(str).values
-          if generator_col in df.columns else lb.copy())
-    rng = np.random.default_rng(SEEDS[0])
-    recs = []
-    p_interactions_raw = []
-
-    for fam, cols in families.items():
-        X = df[cols].values.astype(float)
-
-
-        sc_global, pc1_var_gl = _project_pc1(X)
-
-
-        X_fake = X[lb == 1]
-        if X_fake.shape[0] < 10:
-            sc_fake_proj = sc_global.copy()
-            pc1_var_fk = pc1_var_gl
-        else:
-            sc_fake_proj, pc1_var_fk = _project_pc1(X_fake, X)
-
-        sc_fake = sc_fake_proj[lb == 1]
-        la_fake = la[lb == 1]
-        ge_fake = ge[lb == 1]
-
-
-        hbl = {}
-        for lang in languages:
-            mf = (lb == 1) & (la == lang)
-            mr = (lb == 0) & (la == lang)
-            if mf.sum() >= 5 and mr.sum() >= 5:
-                hbl[lang] = _hellinger(sc_global[mf], sc_global[mr])
-        hv = np.array(list(hbl.values()))
-        hm = float(np.mean(hv)) if len(hv) > 0 else np.nan
-        hc = (float(np.std(hv) / (hm + 1e-10)) if hm > 1e-5 else np.nan)
-
-
-        d = _cohen(sc_global[lb == 1], sc_global[lb == 0])
-
-
-        sr = _srh_fake(sc_fake, la_fake, ge_fake)
-
-
-        it = _interaction_test(sc_fake, la_fake, ge_fake)
-        p_interactions_raw.append(it.get("p_interaction", np.nan))
-
-
-        ci_lo, ci_hi = _bootstrap_eta2_ratio(sc_fake, la_fake, ge_fake, rng)
-
-
-        cw = _srh_classwise(sc_global, la, lb)
+        summary = _summarize_protocol_auc(
+            sub[auc_cols].to_numpy(dtype=float)
+        )
 
         row = {
-            "family": fam, "n_features": len(cols),
-            "generator_factor": generator_col,
-            "preprocessing": "median+conditional_log1p+zscore",
-            "projection_H_d": "PC1_global", "projection_eta2": "PC1_fake",
-            "pc1_var_global": round(pc1_var_gl, 4),
-            "pc1_var_fake": round(pc1_var_fk, 4),
-            "H_mean": round(hm, 4),
-            "H_cv": round(hc, 4) if not np.isnan(hc) else np.nan,
-            "cohens_d": round(d, 4),
-            "eta2_lang": round(sr["eta2_lang"], 4),
-            "eta2_gen": round(sr["eta2_gen"], 4),
-            "ratio_gen_lang": (round(sr["ratio"], 2) if np.isfinite(sr["ratio"]) else np.nan),
-            "ratio_ci_lo": (round(ci_lo, 2) if not np.isnan(ci_lo) else np.nan),
-            "ratio_ci_hi": (round(ci_hi, 2) if not np.isnan(ci_hi) else np.nan),
-            "eta2_interaction": (round(it["eta2_interaction"], 4)
-                                  if not np.isnan(it.get("eta2_interaction", np.nan)) else np.nan),
-            "p_interaction_raw": (round(it["p_interaction"], 4)
-                                   if not np.isnan(it.get("p_interaction", np.nan)) else np.nan),
-            "eta2_fake": round(cw.get("eta2_fake", np.nan), 4),
-            "eta2_real": round(cw.get("eta2_real", np.nan), 4),
-            "ratio_fr": (round(cw.get("ratio_fr", np.nan), 2)
-                         if not np.isnan(cw.get("ratio_fr", np.nan)) else np.nan),
-            "profile": cw.get("profile", "N/A"),
+            "protocol": sub["protocol"].iloc[0],
+            "family": fam,
+            "n_held_out": summary["n_held_out"],
+            "auc_rf": summary["auc"],
+            "ci_lo_rf": summary["ci_lo"],
+            "ci_hi_rf": summary["ci_hi"],
+            "auc_seed_sd_rf": summary["auc_seed_sd"],
+            "eer_rf": float(
+                sub[eer_cols].to_numpy(
+                    dtype=float
+                ).mean()
+            ),
         }
-        row.update({f"H_{l}": round(v, 4) for l, v in hbl.items()})
-        recs.append(row)
-        cprint(f"  {fam:8s}: H={_fmt(hm)} [global] d={_fmt(d,2)} "
-               f"eta2_gen={_fmt(sr['eta2_gen'])} eta2_lang={_fmt(sr['eta2_lang'])} "
-               f"ratio={_fmt(sr['ratio'], 1)}x "
-               f"CI=[{_fmt(ci_lo, 1)},{_fmt(ci_hi, 1)}] [fake] "
-               f"p_int={_fmt(it.get('p_interaction', np.nan))}")
 
-    dout = pd.DataFrame(recs)
+        for seed in SEEDS:
 
+            name = f"macro_auc_seed_{seed}"
+            row[name] = summary[name]
 
-    p_bh = bh_correct_interactions(p_interactions_raw)
-    dout["p_interaction_bh"] = [round(p, 4) for p in p_bh]
+        records.append(row)
 
-    dout["p_interaction"] = dout["p_interaction_bh"]
-
-    dout = dout.sort_values("H_mean", ascending=False)
-    dout.to_csv(out_file, index=False)
-    logger.info(f"  SQ1 -> {out_file.name}")
-    return dout
-
-
-def sq2(df, families, tables_dir, languages, out_name="SQ2_invariance.csv"):
-    out_file = Path(tables_dir) / out_name
-    if out_file.exists():
-        cached = pd.read_csv(out_file)
-        if "preprocessing" in cached.columns:
-            logger.info(f"  SQ2 deja calcule -> {out_file.name}")
-            return cached
-        logger.warning(f"  SQ2 cache ancien ignore -> {out_file.name}")
-
-    logger.info("SQ2: Discriminative Invariance [PC1_global]")
-    lb = df["label"].values
-    la = df["language"].values
-    recs = []
-
-    for fam, cols in families.items():
-        X = df[cols].values.astype(float)
-        sc, pc1_var = _project_pc1(X)
-
-        a = sc[lb == 1][np.isfinite(sc[lb == 1])]
-        b = sc[lb == 0][np.isfinite(sc[lb == 0])]
-        if len(a) >= 2 and len(b) >= 2:
-            stat, pmw = mannwhitneyu(a, b, alternative="two-sided")
-            rb = abs(1 - 2 * stat / (len(a) * len(b)))
-        else:
-            pmw, rb = np.nan, np.nan
-
-        def kw(cv):
-            grps = {l: sc[(lb == cv) & (la == l)] for l in languages}
-            grps = {l: v[np.isfinite(v)] for l, v in grps.items()
-                    if v[np.isfinite(v)].shape[0] >= MIN_SAMPLES_KW}
-            if len(grps) < 2:
-                return np.nan, 0
-            try:
-                _, p = kruskal(*grps.values())
-                return float(p), len(grps)
-            except ValueError:
-                return np.nan, 0
-
-        pkf, nkf = kw(1)
-        pkr, nkr = kw(0)
-        recs.append({"family": fam, "projection": "PC1_global",
-                      "preprocessing": "median+conditional_log1p+zscore",
-                      "pc1_variance_ratio": round(pc1_var, 4),
-                      "rb": round(rb, 4) if not np.isnan(rb) else np.nan,
-                      "p_mw_raw": pmw, "p_kwf_raw": pkf, "p_kwr_raw": pkr,
-                      "n_groups_kwf": nkf, "n_groups_kwr": nkr})
-        cprint(f"  {fam:8s}: r_b={_fmt(rb)}  p_MW={_fmt(pmw)}  p_KWf={_fmt(pkf)}")
-
-    dout = pd.DataFrame(recs)
-    for raw, corr in [("p_mw_raw", "p_mw_corrected"),
-                       ("p_kwf_raw", "p_kwf_corrected"),
-                       ("p_kwr_raw", "p_kwr_corrected")]:
-        _, c, _, _ = multipletests(dout[raw].fillna(1.).tolist(), alpha=ALPHA, method="fdr_bh")
-        dout[corr] = c
-
-    dout["discriminative"] = dout["p_mw_corrected"] < ALPHA
-    dout["stable_fake"] = (dout["p_kwf_corrected"] >= ALPHA) & (dout["n_groups_kwf"] >= 2)
-    dout["stable_real"] = (dout["p_kwr_corrected"] >= ALPHA) & (dout["n_groups_kwr"] >= 2)
-
-
-    dout["language_independent"] = (
-        dout["discriminative"] & dout["stable_fake"] & dout["stable_real"]
+    result = pd.DataFrame(records).sort_values(
+        "auc_rf", ascending=False
     )
 
-    logger.info(f"  Discriminatif  : {dout['discriminative'].sum()}/{len(dout)}")
-    logger.info(f"  Stable fake    : {dout['stable_fake'].sum()}/{len(dout)}")
-    logger.info(f"  Stable real    : {dout['stable_real'].sum()}/{len(dout)}")
-    logger.info(f"  Lang-invariant : {dout['language_independent'].sum()}/{len(dout)}")
-    dout.to_csv(out_file, index=False)
-    logger.info(f"  SQ2 -> {out_file.name}")
-    return dout
+    path = _table_path(
+        tables_dir,
+        f"{Path(out_name).stem}_summary.csv"
+    )
+
+    _write_csv(result, path)
+
+    return result
 
 
-def sq3_lolo(df, families, tables_dir, ckpt_dir, languages,
-             out_name="SQ3_lolo.csv", ckpt_name="lolo.pkl", run_lr=True):
-    out_file = Path(tables_dir) / out_name
-    cp = Path(ckpt_dir) / ckpt_name
+def _sq3(
+    df,
+    families,
+    tables_dir,
+    ckpt_dir,
+    held_values,
+    protocol,
+    out_name,
+    ckpt_name,
+    run_lr=False
+):
+    df = df.reset_index(drop=True)
 
-    records = []
-    done = set()
-    if cp.exists():
-        ex = pd.read_pickle(cp)
-        if "auc_rf_seed_0" in ex.columns:
-            records = ex.to_dict("records")
-            done = {(r["held_out"], r["family"]) for r in records}
-        else:
-            logger.warning(f"  Checkpoint ancien ignore (metriques par seed absentes): {cp.name}")
+    held_values = list(held_values)
 
-    all_keys = {(l, f) for l in languages for f in families}
-    todo_keys = all_keys - done
-    if not todo_keys:
-        logger.info(f"  SQ3-LOLO deja complet -> {out_file.name}")
-        dout = pd.DataFrame(records)
-        dout.to_csv(out_file, index=False)
-        _write_protocol_summary(dout, tables_dir, out_name)
-        return dout
+    path = _table_path(tables_dir, out_name)
+    cp = _table_path(ckpt_dir, ckpt_name)
 
-    logger.info("SQ3-LOLO")
-    splits = {}
-    for lang in languages:
-        if all((lang, f) in done for f in families):
+    key = _analysis_key(
+        df,
+        families,
+        protocol,
+        held_values,
+        run_lr
+    )
+
+    records = _load_checkpoint(cp, key)
+
+    done = {
+        (r["held_out"], r["family"])
+        for r in records
+    }
+
+    for held in held_values:
+
+        if all(
+            (held, fam) in done
+            for fam in families
+        ):
+
             continue
-        dtr = df[df["language"] != lang].copy()
-        dte = df[df["language"] == lang].copy()
-        if len(dte) < 10 or len(np.unique(dte["label"].values)) < 2:
-            logger.warning(f"  SQ3-LOLO skip {lang} : donnees insuffisantes")
-            continue
-        splits[lang] = (dtr, dte)
 
-    for lang, (dtr, dte) in splits.items():
-        fs = _stable_seed(lang)
+        dtr, dte, seed = _split_fold(
+            df, held, protocol
+        )
+
         for fam, cols in families.items():
-            if (lang, fam) in done:
+
+            if (held, fam) in done:
                 continue
-            Xtr, ytr, Xte, yte = _fold(dtr, dte, cols, fs)
-            rf = _multiseed(Xtr, ytr, Xte, yte)
-            best = rf.get("best_params", {})
+
+            Xtr, ytr, Xte, yte = _fold(
+                dtr, dte, cols, seed
+            )
+
+            rf = _multiseed(
+                Xtr, ytr, Xte, yte
+            )
+
+            params = rf["best_params"]
+
             row = {
-                "protocol": "LOLO", "held_out": lang, "family": fam,
-                "auc_rf": rf["auc"], "ci_lo_rf": rf["ci_lo"], "ci_hi_rf": rf["ci_hi"],
-                "eer_rf": rf["eer"], "balanced_acc_rf": rf["balanced_acc"], "f1_rf": rf["f1"],
+                "protocol": protocol,
+                "held_out": held,
+                "family": fam,
+                "auc_rf": rf["auc"],
+                "eer_rf": rf["eer"],
+                "auc_seed_sd_rf": rf["auc_seed_sd"],
+                "balanced_acc_rf": rf["balanced_acc"],
+                "f1_rf": rf["f1"],
+                "n_train": len(ytr),
                 "n_test": len(yte),
-                "rf_n_estimators": best.get("n_estimators") if best else None,
-                "rf_max_depth": best.get("max_depth") if best else None,
+                "n_test_real": int(np.sum(yte == 0)),
+                "n_test_fake": int(np.sum(yte == 1)),
+                "rf_n_estimators": params["n_estimators"],
+                "rf_max_depth": params["max_depth"],
             }
-            _add_seed_columns(row, rf, prefix="rf")
+
+            _add_seed_columns(row, rf)
+
             if run_lr:
-                lr = _multiseed(Xtr, ytr, Xte, yte, lr_only=True)
+
+                lr = _multiseed(
+                    Xtr,
+                    ytr,
+                    Xte,
+                    yte,
+                    lr_only=True
+                )
+
                 row.update({
-                    "auc_lr": lr["auc"], "eer_lr": lr["eer"],
-                    "balanced_acc_lr": lr["balanced_acc"], "f1_lr": lr["f1"],
-                    "lr_C": lr.get("best_params", {}).get("C") if lr.get("best_params") else None,
+                    "auc_lr": lr["auc"],
+                    "eer_lr": lr["eer"],
+                    "balanced_acc_lr": lr["balanced_acc"],
+                    "f1_lr": lr["f1"],
+                    "lr_C": lr["best_params"]["C"],
                 })
-                _add_seed_columns(row, lr, prefix="lr")
+
+                _add_seed_columns(
+                    row, lr, prefix="lr"
+                )
+
             records.append(row)
-            done.add((lang, fam))
-            cprint(f"  LOLO {lang} {fam}: AUC={rf['auc']:.4f} "
-                   f"[{rf['ci_lo']:.3f},{rf['ci_hi']:.3f}] EER={rf['eer']:.3f} "
-                   f"RF={best}")
-            tmp = pd.DataFrame(records)
-            tmp.to_pickle(cp)
-            tmp.to_csv(out_file, index=False)
 
-    dout = pd.DataFrame(records)
-    dout.to_pickle(cp)
-    dout.to_csv(out_file, index=False)
-    _write_protocol_summary(dout, tables_dir, out_name)
-    logger.info(f"  SQ3-LOLO -> {out_file.name}")
-    return dout
+            done.add((held, fam))
+
+            cprint(
+                f"{protocol} {held} {fam}: "
+                f"AUC={rf['auc']:.4f}, "
+                f"EER={rf['eer']:.4f}"
+            )
+
+            _save_checkpoint(
+                cp, key, records
+            )
+
+            _write_csv(
+                pd.DataFrame(records),
+                path
+            )
+
+    expected = {
+        (h, f)
+        for h in held_values
+        for f in families
+    }
+
+    if (
+        done != expected
+        or len(records) != len(expected)
+    ):
+
+        raise ValueError(
+            "Incomplete or duplicated protocol results."
+        )
+
+    result = pd.DataFrame(records)
+
+    _write_csv(result, path)
+
+    _write_protocol_summary(
+        result,
+        tables_dir,
+        out_name
+    )
+
+    return result
 
 
-def sq3_logo(df, families, tables_dir, ckpt_dir,
-             out_name="SQ3_logo.csv", ckpt_name="logo.pkl"):
-\
-\
-\
-\
-\
-\
-\
-\
-\
+def sq3_lolo(
+    df,
+    families,
+    tables_dir,
+    ckpt_dir,
+    languages,
+    out_name="SQ3_lolo.csv",
+    ckpt_name="lolo.pkl",
+    run_lr=False
+):
+    return _sq3(
+        df,
+        families,
+        tables_dir,
+        ckpt_dir,
+        languages,
+        "LOLO",
+        out_name,
+        ckpt_name,
+        run_lr
+    )
 
-    if "generator" not in df.columns:
-        return None
-    if "model_name" not in df.columns:
-        df = df.copy()
-        df["model_name"] = df["generator"].where(
-            df["label"] == 0, df["generator"].str.split("/").str[-1])
 
-    models = sorted(df.loc[df["label"] == 1, "model_name"].dropna().unique().tolist())
-    models = [m for m in models if m != "real"]
+def sq3_logo(
+    df,
+    families,
+    tables_dir,
+    ckpt_dir,
+    out_name="SQ3_logo.csv",
+    ckpt_name="logo.pkl"
+):
+    models = _models(df)
+
     if len(models) < 2:
         return None
 
-    out_file = Path(tables_dir) / out_name
-    cp = Path(ckpt_dir) / ckpt_name
+    return _sq3(
+        df,
+        families,
+        tables_dir,
+        ckpt_dir,
+        models,
+        "LOGO",
+        out_name,
+        ckpt_name
+    )
+
+
+def exact_spearman(x, y):
+
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+
+    if x.shape != (9,) or y.shape != (9,):
+
+        raise ValueError(
+            "Exact family-level test requires nine paired values."
+        )
+
+    if (
+        not np.all(np.isfinite(x))
+        or not np.all(np.isfinite(y))
+    ):
+
+        raise ValueError(
+            "Missing values in family-level correlation."
+        )
+
+    a = rankdata(x)
+    b = rankdata(y)
+
+    a = a - a.mean()
+    b = b - b.mean()
+
+    denom = (
+        np.linalg.norm(a)
+        * np.linalg.norm(b)
+    )
+
+    if denom == 0:
+        return np.nan, np.nan
+
+    obs = float(
+        np.sum(a * b) / denom
+    )
+
+    count = 0
+    total = 0
+
+    it = permutations(b.tolist())
+
+    while True:
+
+        batch = list(islice(it, 8192))
+
+        if not batch:
+            break
+
+        stats = (
+            np.sum(
+                np.asarray(batch) * a,
+                axis=1
+            ) / denom
+        )
+
+        count += int(np.sum(
+            np.abs(stats) >= abs(obs) - 1e-12
+        ))
+
+        total += len(batch)
+
+    return obs, float(count / total)
+
+
+def _protocol_macro(data, name):
+
+    rows = []
+
+    for fam, sub in data.groupby(
+        "family", sort=False
+    ):
+
+        cols = [
+            f"auc_rf_seed_{s}" for s in SEEDS
+        ]
+
+        summary = _summarize_protocol_auc(
+            sub[cols].to_numpy(dtype=float)
+        )
+
+        rows.append({
+            "family": fam,
+            f"auc_{name}": summary["auc"]
+        })
+
+    return pd.DataFrame(rows)
+
+
+def write_geometry_lolo_correlation(
+    geometry,
+    dlolo,
+    tables_dir,
+    out_name="SQ3_geometry_lolo_correlation.csv"
+):
+    lolo = _protocol_macro(
+        dlolo, "lolo"
+    )
+
+    paired = geometry[
+        ["family", "H_mean"]
+    ].merge(
+        lolo,
+        on="family",
+        validate="one_to_one"
+    ).sort_values("family")
+
+    rho, p = exact_spearman(
+        paired["H_mean"],
+        paired["auc_lolo"]
+    )
+
+    result = pd.DataFrame([{
+        "n_families": len(paired),
+        "spearman_rho": rho,
+        "p_exact_two_sided": p,
+        "n_permutations": 362880,
+    }])
+
+    _write_csv(
+        result,
+        _table_path(tables_dir, out_name)
+    )
+
+    return result
+
+
+def compute_delta(
+    dlolo,
+    dlogo,
+    tables_dir,
+    out_name="SQ3_delta.csv"
+):
+    lolo = _protocol_macro(
+        dlolo, "lolo"
+    )
+
+    if dlogo is None or dlogo.empty:
+
+        result = lolo.assign(
+            auc_logo=np.nan,
+            delta=np.nan
+        )
+
+    else:
+
+        logo = _protocol_macro(
+            dlogo, "logo"
+        )
+
+        result = lolo.merge(
+            logo,
+            on="family",
+            validate="one_to_one"
+        )
+
+        if (
+            len(result) != len(lolo)
+            or len(result) != len(logo)
+        ):
+
+            raise ValueError(
+                "Descriptor families differ between protocols."
+            )
+
+        result["delta"] = (
+            result["auc_logo"]
+            - result["auc_lolo"]
+        )
+
+        result = result.sort_values("delta")
+
+    _write_csv(
+        result,
+        _table_path(tables_dir, out_name)
+    )
+
+    return result
+
+
+def _positive_class_shap(explainer, X):
+
+    sv = explainer.shap_values(X)
+
+    if isinstance(sv, list):
+
+        sv = sv[1]
+
+    else:
+
+        sv = np.asarray(sv)
+
+        if sv.ndim == 3:
+            sv = sv[:, :, 1]
+
+    sv = np.asarray(sv, dtype=float)
+
+    if (
+        sv.shape != X.shape
+        or not np.all(np.isfinite(sv))
+    ):
+
+        raise ValueError(
+            "Unexpected SHAP output shape or non-finite values."
+        )
+
+    return np.abs(sv)
+
+
+def _write_shap_derived_outputs(
+    dout,
+    families,
+    tables_dir,
+    protocol,
+    out_name
+):
+    result = dout.copy()
+
+    phi_cols = [
+        f"phi_{f}" for f in families
+    ]
+
+    total_cols = [
+        f"total_{f}" for f in families
+    ]
+
+    phi_denom = result[
+        phi_cols
+    ].sum(axis=1).replace(0, np.nan)
+
+    total_denom = result[
+        total_cols
+    ].sum(axis=1).replace(0, np.nan)
+
+    for fam in families:
+
+        result[f"share_{fam}"] = (
+            100.0
+            * result[f"phi_{fam}"]
+            / phi_denom
+        )
+
+        result[f"total_share_{fam}"] = (
+            100.0
+            * result[f"total_{fam}"]
+            / total_denom
+        )
+
+    measure_cols = (
+        phi_cols
+        + total_cols
+        + [
+            f"{prefix}_{fam}"
+            for prefix in ("share", "total_share")
+            for fam in families
+        ]
+    )
+
+    grouped = result.groupby(
+        ["protocol", "strata"],
+        sort=False
+    )
+
+    macro = grouped[
+        measure_cols
+    ].mean().reset_index()
+
+    counts = grouped.agg(
+        n_folds=("held_out", "nunique"),
+        n_sampled=("n", "sum")
+    ).reset_index()
+
+    macro = counts.merge(
+        macro,
+        on=["protocol", "strata"]
+    )
+
+    stem = Path(out_name).stem
+
+    _write_csv(
+        macro,
+        _table_path(
+            tables_dir,
+            f"{stem}_summary.csv"
+        )
+    )
 
     records = []
-    done = set()
-    if cp.exists():
-        ex = pd.read_pickle(cp)
-        if "auc_rf_seed_0" in ex.columns:
-            records = ex.to_dict("records")
-            done = {(r["held_out"], r["family"]) for r in records}
-        else:
-            logger.warning(f"  Checkpoint ancien ignore (metriques par seed absentes): {cp.name}")
 
-    all_keys = {(m, f) for m in models for f in families}
-    todo_keys = all_keys - done
-    if not todo_keys:
-        logger.info(f"  SQ3-LOGO deja complet -> {out_file.name}")
-        dout = pd.DataFrame(records)
-        dout.to_csv(out_file, index=False)
-        _write_protocol_summary(dout, tables_dir, out_name)
-        return dout
+    for held, sub in result.groupby(
+        "held_out", sort=False
+    ):
 
-    logger.info(f"SQ3-LOGO ({len(models)} modeles)")
-    dreal = df[df["label"] == 0].copy()
-    models_todo = sorted({m for (m, _) in todo_keys})
+        strata = sub.set_index("strata")
 
-    for model in tqdm(models_todo, desc="LOGO"):
-        dtef = df[(df["label"] == 1) & (df["model_name"] == model)].copy()
-        dtrf = df[(df["label"] == 1) & (df["model_name"] != model)].copy()
-        if len(dtef) < 10:
-            continue
-        gs = _stable_seed(model)
-        nte = len(dtef)
+        for err, ctrl in [
+            ("FP", "TN"),
+            ("FN", "TP")
+        ]:
 
+            if (
+                err not in strata.index
+                or ctrl not in strata.index
+            ):
 
-        rte = (dreal.sample(n=min(nte, len(dreal)), random_state=gs)
-               if len(dreal) >= nte else dreal)
-        rtr = dreal.drop(rte.index) if len(dreal) > nte else dreal
-        dtr = pd.concat([dtrf, rtr]).reset_index(drop=True)
-        dte = pd.concat([dtef, rte]).reset_index(drop=True)
-        if len(np.unique(dte["label"].values)) < 2:
-            continue
-
-        for fam, cols in families.items():
-            if (model, fam) in done:
                 continue
-            Xtr, ytr, Xte, yte = _fold(dtr, dte, cols, gs)
-            rf = _multiseed(Xtr, ytr, Xte, yte)
-            best = rf.get("best_params", {})
+
+            e = strata.loc[err]
+            c = strata.loc[ctrl]
+
+            if min(e["n"], c["n"]) < SHAP_MIN_STRATUM:
+                continue
+
             row = {
-                "protocol": "LOGO", "held_out": model, "family": fam,
-                "auc_rf": rf["auc"], "ci_lo_rf": rf["ci_lo"], "ci_hi_rf": rf["ci_hi"],
-                "eer_rf": rf["eer"], "balanced_acc_rf": rf["balanced_acc"], "f1_rf": rf["f1"],
-                "n_test": len(yte),
-                "rf_n_estimators": best.get("n_estimators") if best else None,
-                "rf_max_depth": best.get("max_depth") if best else None,
+                "held_out": held,
+                "protocol": protocol,
+                "error_type": err,
+                "n_error": int(e["n"]),
+                "n_correct": int(c["n"]),
             }
-            _add_seed_columns(row, rf, prefix="rf")
+
+            for fam in families:
+
+                row[f"delta_share_{fam}"] = (
+                    e[f"share_{fam}"]
+                    - c[f"share_{fam}"]
+                )
+
+                row[f"delta_total_share_{fam}"] = (
+                    e[f"total_share_{fam}"]
+                    - c[f"total_share_{fam}"]
+                )
+
             records.append(row)
-            done.add((model, fam))
-            tmp = pd.DataFrame(records)
-            tmp.to_pickle(cp)
-            tmp.to_csv(out_file, index=False)
 
-    dout = pd.DataFrame(records)
-    dout.to_pickle(cp)
-    dout.to_csv(out_file, index=False)
-    _write_protocol_summary(dout, tables_dir, out_name)
-    logger.info(f"  SQ3-LOGO -> {out_file.name}")
-    return dout
+    contrast_cols = [
+        "held_out",
+        "protocol",
+        "error_type",
+        "n_error",
+        "n_correct"
+    ] + [
+        f"{prefix}_{fam}"
+        for fam in families
+        for prefix in (
+            "delta_share",
+            "delta_total_share"
+        )
+    ]
+
+    delta = pd.DataFrame(
+        records,
+        columns=contrast_cols
+    )
+
+    delta_stem = stem.replace(
+        "SQ4_shap_",
+        "SQ4_delta_shap_",
+        1
+    )
+
+    if delta_stem == stem:
+        delta_stem = stem + "_delta"
+
+    _write_csv(
+        delta,
+        _table_path(
+            tables_dir,
+            f"{delta_stem}.csv"
+        )
+    )
+
+    performance = result[[
+        "protocol",
+        "held_out",
+        "auc",
+        "eer",
+        "n_test"
+    ]].drop_duplicates()
+
+    _write_csv(
+        performance,
+        _table_path(
+            tables_dir,
+            f"{stem}_performance.csv"
+        )
+    )
+
+    perf_macro = pd.DataFrame([{
+        "protocol": protocol,
+        "n_held_out": performance["held_out"].nunique(),
+        "auc": performance["auc"].mean(),
+        "eer": performance["eer"].mean(),
+    }])
+
+    _write_csv(
+        perf_macro,
+        _table_path(
+            tables_dir,
+            f"{stem}_performance_summary.csv"
+        )
+    )
+
+    return result
 
 
-def compute_delta(dlolo, dlogo, tables_dir, out_name="SQ3_delta.csv"):
+def sq4(
+    df,
+    families,
+    tables_dir,
+    ckpt_dir,
+    held_out_values,
+    protocol="lolo",
+    out_name=None,
+    ckpt_name=None,
+    model_name_col="model_name"
+):
+    if shap_lib is None:
 
-    tables_dir = Path(tables_dir)
+        logger.warning(
+            "SHAP is not installed; SQ4 was not executed."
+        )
 
-    def protocol_macro(data, name):
-        recs = []
-        for fam, sub in data.groupby("family"):
-            vals = []
-            for seed in SEEDS:
-                col = f"auc_rf_seed_{seed}"
-                if col in sub.columns and sub[col].notna().any():
-                    vals.append(float(sub[col].mean()))
-            auc = float(np.mean(vals)) if vals else float(sub["auc_rf"].mean())
-            recs.append({"family": fam, f"auc_{name}": auc})
-        return pd.DataFrame(recs)
-
-    lm = protocol_macro(dlolo[dlolo["protocol"] == "LOLO"], "lolo")
-    if dlogo is None or len(dlogo) == 0:
-        d = lm.copy()
-        d["auc_logo"] = np.nan
-        d["delta"] = np.nan
-    else:
-        lom = protocol_macro(dlogo, "logo")
-        d = lm.merge(lom, on="family", how="outer")
-        d["delta"] = (d["auc_logo"] - d["auc_lolo"]).round(4)
-        d = d.sort_values("delta")
-    d.to_csv(tables_dir / out_name, index=False)
-    logger.info(f"  Delta -> {out_name}")
-    return d
-
-
-def sq4(df, families, tables_dir, ckpt_dir, held_out_values, protocol="lolo",
-        out_name=None, ckpt_name=None, model_name_col="model_name"):
-\
-\
-\
-\
-\
-\
-\
-\
-\
-\
-\
-\
-\
-\
-\
-
-    if not SHAP_AVAILABLE:
-        logger.warning("shap non disponible - SQ4 ignore")
         return None
 
-    out_name = out_name or f"SQ4_shap_{protocol}.csv"
-    ckpt_name = ckpt_name or f"shap_{protocol}_ckpt.pkl"
-    out_file = Path(tables_dir) / out_name
-    cp = Path(ckpt_dir) / ckpt_name
+    protocol = protocol.lower()
 
-    all_cols = [c for cs in families.values() for c in cs]
+    if protocol not in ("lolo", "logo"):
 
-    records = []
-    done = set()
-    if cp.exists():
-        ex = pd.read_pickle(cp)
-        records = ex.to_dict("records")
-        done = set(ex["held_out"].unique())
+        raise ValueError(
+            "Unsupported SHAP protocol."
+        )
 
-    todo = [h for h in sorted(held_out_values) if h not in done]
-    if not todo:
-        logger.info(f"  SQ4-{protocol} deja complet -> {out_file.name}")
-        dout = pd.DataFrame(records)
-        if len(dout) > 0:
-            dout = _write_shap_derived_outputs(dout, families, tables_dir, protocol)
-            dout.to_csv(out_file, index=False)
-        return dout if len(dout) > 0 else None
+    df = df.reset_index(drop=True)
 
-    logger.info(f"SQ4: SHAP ({protocol.upper()})")
+    held_values = sorted(held_out_values)
 
-    for held in tqdm(todo, desc=f"SHAP {protocol}"):
-        if protocol == "lolo":
-            dtr = df[df["language"] != held].copy()
-            dte = df[df["language"] == held].copy()
-            fs = _stable_seed(held)
-        else:
-            dp = df[df["label"] == 0].copy()
-            dtef = df[(df["label"] == 1) & (df[model_name_col] == held)].copy()
-            dtrf = df[(df["label"] == 1) & (df[model_name_col] != held)].copy()
-            if len(dtef) < 5:
-                continue
-            fs = _stable_seed(held)
-            nte = len(dtef)
-            rte = (dp.sample(n=min(nte, len(dp)), random_state=fs)
-                   if len(dp) >= nte else dp)
-            dte = pd.concat([dtef, rte]).reset_index(drop=True)
-            dtr = pd.concat([dtrf, dp.drop(rte.index)]).reset_index(drop=True)
-        if len(dte) < 10 or len(np.unique(dte["label"].values)) < 2:
+    out_name = (
+        out_name
+        or f"SQ4_shap_{protocol}.csv"
+    )
+
+    ckpt_name = (
+        ckpt_name
+        or f"shap_{protocol}_ckpt.pkl"
+    )
+
+    path = _table_path(
+        tables_dir, out_name
+    )
+
+    cp = _table_path(
+        ckpt_dir, ckpt_name
+    )
+
+    key = _analysis_key(
+        df,
+        families,
+        f"SHAP_{protocol}",
+        held_values,
+        model_name_col
+    )
+
+    records = _load_checkpoint(cp, key)
+
+    done = {
+        r["held_out"] for r in records
+    }
+
+    all_cols = [
+        c for cs in families.values()
+        for c in cs
+    ]
+
+    if (
+        len(all_cols) != 155
+        or len(families) != 9
+        or len(set(all_cols)) != 155
+    ):
+
+        raise ValueError(
+            "SQ4 requires all nine families and 155 distinct dimensions."
+        )
+
+    for held in held_values:
+
+        if held in done:
             continue
 
-        Xtr, ytr, Xte, yte = _fold(dtr, dte, all_cols, fs)
+        dtr, dte, seed = _split_fold(
+            df,
+            held,
+            protocol.upper(),
+            model_name_col
+        )
 
-        clf = _rf(SEEDS[0])
+        Xtr, ytr, Xte, yte = _fold(
+            dtr,
+            dte,
+            all_cols,
+            seed
+        )
+
+        clf = _rf(
+            SEEDS[0],
+            n_estimators=150,
+            max_depth=12
+        )
+
         clf.fit(Xtr, ytr)
+
         yp = clf.predict_proba(Xte)[:, 1]
 
-        ev, thr = _eer(yte, yp)
-        yb = (yp >= thr).astype(int)
-        oc = np.where((yte == 1) & (yb == 1), "TP",
-             np.where((yte == 0) & (yb == 0), "TN",
-             np.where((yte == 1) & (yb == 0), "FN", "FP")))
+        auc = float(
+            roc_auc_score(yte, yp)
+        )
 
-        try:
-            expl = shap_lib.TreeExplainer(clf)
-            rng = np.random.default_rng(SEEDS[0])
-            ns = min(300, len(Xte))
+        eer, threshold = _eer(yte, yp)
 
-            ids = rng.choice(len(Xte), ns, replace=False)
-            sv = expl.shap_values(Xte[ids])
-            if isinstance(sv, list):
-                sv = np.abs(sv[1])
-            elif hasattr(sv, "ndim") and sv.ndim == 3:
-                sv = np.abs(sv[:, :, 1])
-            else:
-                sv = np.abs(sv)
-        except Exception as e:
-            logger.warning(f"SHAP {held}: {e}")
-            continue
+        if not np.isfinite(threshold):
 
-        ocs = oc[ids]
-        n_added = 0
-        for st in ["TP", "TN", "FP", "FN"]:
-            mk = ocs == st
-            if mk.sum() == 0:
+            raise ValueError(
+                f"Invalid EER threshold: {held}"
+            )
+
+        yb = (yp >= threshold).astype(int)
+
+        outcomes = np.where(
+            (yte == 1) & (yb == 1),
+            "TP",
+            np.where(
+                (yte == 0) & (yb == 0),
+                "TN",
+                np.where(
+                    yte == 1,
+                    "FN",
+                    "FP"
+                )
+            )
+        )
+
+        rng = np.random.default_rng(SEEDS[0])
+
+        ns = min(
+            SHAP_MAX_SAMPLES,
+            len(Xte)
+        )
+
+        ids = rng.choice(
+            len(Xte),
+            ns,
+            replace=False
+        )
+
+        explainer = shap_lib.TreeExplainer(
+            clf,
+            feature_perturbation="tree_path_dependent",
+            model_output="raw"
+        )
+
+        sv = _positive_class_shap(
+            explainer, Xte[ids]
+        )
+
+        sampled_outcomes = outcomes[ids]
+
+        fold_records = []
+
+        for stratum in (
+            "TP", "TN", "FP", "FN"
+        ):
+
+            mask = sampled_outcomes == stratum
+
+            if not np.any(mask):
                 continue
 
-            msv = sv[mk].mean(axis=0)
-            row = {"held_out": held, "protocol": protocol, "strata": st,
-                   "n": int(mk.sum()),
-                   "auc": float(roc_auc_score(yte, yp)),
-                   "eer": float(ev)}
-            off = 0
+            mean_shap = sv[mask].mean(axis=0)
+
+            row = {
+                "held_out": held,
+                "protocol": protocol,
+                "strata": stratum,
+                "n": int(mask.sum()),
+                "n_test": len(yte),
+                "n_sampled_fold": ns,
+                "auc": auc,
+                "eer": eer,
+                "eer_threshold": threshold,
+            }
+
+            offset = 0
+
             for fam, cols in families.items():
 
-                row[f"phi_{fam}"] = float(msv[off:off + len(cols)].mean())
-                off += len(cols)
-            records.append(row)
-            n_added += 1
+                part = mean_shap[
+                    offset:offset + len(cols)
+                ]
+
+                row[f"phi_{fam}"] = float(
+                    part.mean()
+                )
+
+                row[f"total_{fam}"] = float(
+                    part.sum()
+                )
+
+                offset += len(cols)
+
+            fold_records.append(row)
+
+        records.extend(fold_records)
 
         done.add(held)
-        cprint(f"  SHAP {protocol} {held}: AUC={roc_auc_score(yte, yp):.4f} "
-               f"EER={ev:.3f} strates={n_added}")
-        tmp = pd.DataFrame(records)
-        tmp.to_pickle(cp)
-        tmp.to_csv(out_file, index=False)
+
+        _save_checkpoint(
+            cp, key, records
+        )
+
+        _write_csv(
+            pd.DataFrame(records),
+            path
+        )
+
+        cprint(
+            f"SQ4 {protocol} {held}: "
+            f"AUC={auc:.4f}, EER={eer:.4f}"
+        )
+
+    if done != set(held_values):
+
+        raise ValueError(
+            "Incomplete SHAP protocol."
+        )
 
     if not records:
-        logger.warning(f"  SQ4-{protocol} : aucun resultat")
         return None
 
-    dout = pd.DataFrame(records)
-    dout = _write_shap_derived_outputs(dout, families, tables_dir, protocol)
-    dout.to_pickle(cp)
-    dout.to_csv(out_file, index=False)
+    result = _write_shap_derived_outputs(
+        pd.DataFrame(records),
+        families,
+        tables_dir,
+        protocol,
+        out_name
+    )
 
-    logger.info(f"  SQ4-{protocol} -> {out_file.name}")
-    return dout
+    _write_csv(result, path)
+
+    return result

@@ -1,17 +1,20 @@
-
 {
   "study": "Understanding When Handcrafted Acoustic Descriptors Generalise: A Geometry-Driven Analysis Across Languages and Synthesis Systems",
   "audio": {
     "sampling_rate_hz": 16000,
     "mono": true,
-    "maximum_loaded_duration_seconds": 4.0,
-    "minimum_duration_after_trimming_seconds": 1.0,
+    "maximum_loaded_duration_seconds": 4,
+    "minimum_duration_after_trimming_seconds": 1,
     "silence_trim_top_db": 30,
     "peak_amplitude_normalisation": true,
     "data_augmentation": false,
     "n_fft": 2048,
     "window_length_samples": 2048,
-    "hop_length_samples": 512
+    "hop_length_samples": 512,
+    "peak_amplitude_threshold": 0.000001,
+    "peak_amplitude_threshold_cqcc_cpp": 1e-8,
+    "loading_dtype": "float32",
+    "cqcc_cpp_computation_dtype": "float64"
   },
   "features": {
     "total_dimensions": 155,
@@ -28,78 +31,7 @@
     },
     "cqcc": {
       "bins_per_octave": 96,
-      "requested_octaves": 9,
       "fmin_hz": 32.7,
-      "nyquist_capped_bins_at_16khz": 761
-    }
-  },
-  "preprocessing": {
-    "imputation": "feature-wise median fitted on the relevant fit partition",
-    "optional_transform": "log1p for non-negative dimensions failing Shapiro-Wilk at alpha=0.05",
-    "normalisation": "feature-wise z-score",
-    "pca_global_fit_partition": "all genuine and synthetic observations",
-    "pca_fake_fit_partition": "synthetic observations only"
-  },
-  "classifier": {
-    "model": "RandomForestClassifier",
-    "criterion": "gini",
-    "max_features": "sqrt",
-    "class_weight": "balanced",
-    "n_estimators_grid": [100, 150, 200],
-    "max_depth_grid": [8, 12, 16],
-    "seeds": [0, 42, 123, 456, 1337],
-    "training_balance": "random undersampling of majority class",
-    "internal_validation_fraction": 0.2,
-    "model_selection_seed": 0
-  },
-  "statistics": {
-    "alpha": 0.05,
-    "minimum_samples_per_kruskal_group": 20,
-    "minimum_kruskal_languages": 2,
-    "bootstrap_replicates": 2000,
-    "bootstrap_seed": 0,
-    "confidence_level": 0.95,
-    "interaction_permutations": 999,
-    "residual_cell_structure_test": "Freedman-Lane",
-    "permutation_seed": 0,
-    "multiple_testing": "Benjamini-Hochberg"
-  },
-  "shap": {
-    "algorithm": "TreeExplainer",
-    "n_estimators": 150,
-    "max_depth": 12,
-    "seed": 0,
-    "maximum_sampled_test_observations_per_fold": 300,
-    "minimum_sampled_observations_per_compared_stratum": 20,
-    "aggregation": "mean absolute SHAP over observations and family dimensions"
-  },
-  "corpus_selection": {
-    "mlaad_languages": ["de", "en", "es", "fr", "it", "pl", "ru", "uk"],
-    "mlaad_release": "v5",
-    "mailabs_maximum_real_per_language": 2000,
-    "mailabs_sampling_seed": 42,
-    "minimum_files_per_mlaad_generator_directory": 50,
-    "ggmddc_maximum_per_split_language_class_cell": 2000,
-    "ggmddc_minimum_files_per_cell": 10,
-    "ggmddc_sampling_seed": 42,
-    "ggmddc_pool_original_splits": true
-  },
-  "protocols": {
-    "ggmddc_lolo_folds": 10,
-    "mlaad_mailabs_lolo_folds": 8,
-    "mlaad_logo_folds": 55
-  },
-  "provenance": {
-    "languages": ["en", "es", "fr", "ru"],
-    "balancing_seed": 42,
-    "cross_validation_folds": 5,
-    "cross_validation_seed": 42,
-    "lolo_folds": 4,
-    "lolo_n_estimators": 150,
-    "lolo_max_depth": 12,
-    "lolo_seeds": [0, 42, 123, 456, 1337],
-    "correlation": "Spearman",
-    "permutation_test": "exact two-sided",
-    "correlation_permutations": 362880
-  }
-}
+      "n_coefficients": 20,
+      "log_power_floor": 1e-12,
+      "interpolation": "cubic_spline_on_uniform_linear_frequency_grid",

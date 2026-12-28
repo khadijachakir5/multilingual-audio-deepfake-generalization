@@ -35,3 +35,176 @@
       "n_coefficients": 20,
       "log_power_floor": 1e-12,
       "interpolation": "cubic_spline_on_uniform_linear_frequency_grid",
+      "resampling_parameter_d": 16,
+      "frequency_grid_spacing_hz": 2.04375,
+      "aggregation": [
+        "mean",
+        "standard_deviation"
+      ],
+      "n_bins": 761
+    },
+    "mfcc": {
+      "n_coefficients": 20,
+      "n_mel_filters": 40,
+      "aggregation": [
+        "mean",
+        "standard_deviation"
+      ]
+    },
+    "lfcc": {
+      "n_coefficients": 20,
+      "n_linear_filters": 40,
+      "aggregation": [
+        "mean",
+        "standard_deviation"
+      ]
+    },
+    "cpp": {
+      "cepstrum": "real_power_cepstrum_db",
+      "peak_search_f0_min_hz": 60,
+      "peak_search_f0_max_hz": 500,
+      "trend_fit_quefrency_min_seconds": 0.001,
+      "trend_fit_quefrency_max_seconds": 0.05,
+      "baseline": "linear_regression_evaluated_at_peak_quefrency",
+      "aggregation": [
+        "mean",
+        "standard_deviation",
+        "maximum"
+      ],
+      "log_spectrum_epsilon": 1e-12,
+      "power_cepstrum_epsilon": 1e-20
+    },
+    "jitter": {
+      "f0_estimator": "pYIN",
+      "f0_min_hz": 60,
+      "f0_max_hz": 500,
+      "failed_extraction_value": "NaN"
+    },
+    "pr": {
+      "method": "Unwrapped inter-frame STFT phase differences scaled by sampling rate and hop length"
+    }
+  },
+  "preprocessing": {
+    "imputation": "feature-wise median fitted on the relevant fit partition",
+    "optional_transform": "log1p for non-negative dimensions failing Shapiro-Wilk at alpha=0.05",
+    "normalisation": "feature-wise z-score",
+    "pca_global_fit_partition": "all genuine and synthetic observations",
+    "pca_fake_fit_partition": "synthetic observations only",
+    "shapiro_max_samples": 5000
+  },
+  "classifier": {
+    "model": "RandomForestClassifier",
+    "criterion": "gini",
+    "max_features": "sqrt",
+    "class_weight": "balanced",
+    "n_estimators_grid": [
+      100,
+      150,
+      200
+    ],
+    "max_depth_grid": [
+      8,
+      12,
+      16
+    ],
+    "seeds": [
+      0,
+      42,
+      123,
+      456,
+      1337
+    ],
+    "training_balance": "random undersampling of majority class",
+    "internal_validation_fraction": 0.2,
+    "model_selection_seed": 0
+  },
+  "statistics": {
+    "alpha": 0.05,
+    "minimum_samples_per_kruskal_group": 20,
+    "minimum_kruskal_languages": 2,
+    "bootstrap_replicates": 2000,
+    "bootstrap_seed": 0,
+    "confidence_level": 0.95,
+    "interaction_permutations": 999,
+    "residual_cell_structure_test": "Freedman-Lane",
+    "permutation_seed": 0,
+    "multiple_testing": "Benjamini-Hochberg",
+    "bootstrap_unit": "held-out language or synthesis system, after averaging AUC across seeds"
+  },
+  "shap": {
+    "algorithm": "TreeExplainer",
+    "n_estimators": 150,
+    "max_depth": 12,
+    "seed": 0,
+    "maximum_sampled_test_observations_per_fold": 300,
+    "minimum_sampled_observations_per_compared_stratum": 20,
+    "aggregation": "mean absolute SHAP over observations and family dimensions",
+    "feature_perturbation": "tree_path_dependent",
+    "model_output": "raw"
+  },
+  "corpus_selection": {
+    "mlaad_languages": [
+      "de",
+      "en",
+      "es",
+      "fr",
+      "it",
+      "pl",
+      "ru",
+      "uk"
+    ],
+    "mlaad_release": "v5",
+    "mailabs_maximum_real_per_language": 2000,
+    "mailabs_sampling_seed": 42,
+    "minimum_files_per_mlaad_generator_directory": 50,
+    "ggmddc_maximum_per_split_language_class_cell": 2000,
+    "ggmddc_minimum_files_per_cell": 10,
+    "ggmddc_sampling_seed": 42,
+    "ggmddc_pool_original_splits": true,
+    "mlaad_expected_genuine": 15791,
+    "mlaad_expected_synthetic": 83001,
+    "mlaad_expected_total": 98792,
+    "ggmddc_expected_total": 62097
+  },
+  "protocols": {
+    "ggmddc_lolo_folds": 10,
+    "mlaad_mailabs_lolo_folds": 8,
+    "mlaad_logo_folds": 55,
+    "mlaad_crosslingual_systems": 6,
+    "mlaad_crosslingual_system_observations": 34652
+  },
+  "provenance": {
+    "languages": [
+      "en",
+      "es",
+      "fr",
+      "ru"
+    ],
+    "balancing_seed": 42,
+    "cross_validation_folds": 5,
+    "cross_validation_seed": 42,
+    "lolo_folds": 4,
+    "lolo_n_estimators": 150,
+    "lolo_max_depth": 12,
+    "lolo_seeds": [
+      0,
+      42,
+      123,
+      456,
+      1337
+    ],
+    "correlation": "Spearman",
+    "permutation_test": "exact two-sided",
+    "correlation_permutations": 362880
+  },
+  "feature_tables": {
+    "mlaad_mailabs": {
+      "filename": "features_mlaad_corrected_v6_1.pkl",
+      "sha256": "18050ae10dfe0aef7df56c417e8ea581b6709aa92d1b8b21a1c8709f5b2f6caf"
+    },
+    "ggmddc": {
+      "filename": "features_ggmddc_corrected_v6_1.pkl",
+      "sha256": null
+    }
+  }
+}

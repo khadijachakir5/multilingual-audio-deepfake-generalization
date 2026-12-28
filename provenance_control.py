@@ -1,5 +1,9 @@
-
 import argparse
+import hashlib
+import json
+import sys
+import warnings
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +27,19 @@ GGMDDC_TO_ISO = {
 N_FOLDS = 5
 N_LOGO_FOLDS = 55
 SEED = 42
+
+MLAAD_REFERENCE_SHA256 = (
+    "18050ae10dfe0aef7df56c417e8ea581"
+    "b6709aa92d1b8b21a1c8709f5b2f6caf"
+)
+
+GGMDDC_REFERENCE_SHA256 = (
+    "0a4ac5a3837d3fb804d9eed6feff6615"
+    "f0e39aaf1d117833fd03066b63cdf6db"
+)
+
+MLAAD_REFERENCE_SHAPE = (98792, 163)
+GGMDDC_REFERENCE_SHAPE = (62097, 163)
 
 
 def existing_file(value):
@@ -67,6 +84,12 @@ def parse_args():
         default=None
     )
 
+    parser.add_argument(
+        "--allow-unverified-inputs",
+        action="store_true",
+        help="Permit exploratory analyses with unverified feature tables or LOGO results."
+    )
+
     return parser.parse_args()
 
 
@@ -108,12 +131,101 @@ def _feature_families(df):
     return families
 
 
+def _sha256_file(path):
+    digest = hashlib.sha256()
+
+    with Path(path).open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
+def _load_reference(path, expected_sha256, expected_shape, allow_unverified):
+    actual = _sha256_file(path)
+    matches = actual == expected_sha256
+
+    if not matches:
+        message = (
+            f"Feature table SHA-256 mismatch: {path}. "
+            f"Expected {expected_sha256}; observed {actual}."
+        )
+
+        if not allow_unverified:
+            raise ValueError(message)
+
+        warnings.warn(message)
+
+    df = pd.read_pickle(path)
+
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("Expected a pandas DataFrame.")
+
+    if matches and tuple(df.shape) != expected_shape:
+        raise ValueError(f"Unexpected reference table shape: {df.shape}")
+
+    if not df.columns.is_unique:
+        raise ValueError("Duplicate feature column names.")
+
+    required = ["filepath", "language", "label"]
+
+    if not set(required).issubset(df.columns):
+        raise ValueError("Missing recording metadata.")
+
+    if df[required].isna().any().any():
+        raise ValueError("Missing recording metadata.")
+
+    if (
+        df["filepath"].astype(str).str.strip().eq("").any()
+        or df["filepath"].duplicated().any()
+    ):
+        raise ValueError("Empty or duplicate recording paths.")
+
+    if set(df["label"].unique()) != {0, 1}:
+        raise ValueError("Expected genuine and synthetic labels.")
+
+    _feature_families(df)
+
+    return df, {
+        "sha256": actual,
+        "matches_reference_sha256": matches,
+        "shape": list(df.shape),
+    }
+
+
 def load_genuine_features(
     mailabs_path,
-    ggmddc_path
+    ggmddc_path,
+    *,
+    allow_unverified=False,
+    return_audit=False
 ):
-    dm = pd.read_pickle(mailabs_path)
-    dg = pd.read_pickle(ggmddc_path)
+    dm, audit_m = _load_reference(
+        mailabs_path,
+        MLAAD_REFERENCE_SHA256,
+        MLAAD_REFERENCE_SHAPE,
+        allow_unverified
+    )
+
+    dg, audit_g = _load_reference(
+        ggmddc_path,
+        GGMDDC_REFERENCE_SHA256,
+        GGMDDC_REFERENCE_SHAPE,
+        allow_unverified
+    )
+
+    if "model_name" not in dm.columns:
+        raise ValueError("Missing MLAAD synthesis-system identifiers.")
+
+    models = sorted(
+        dm.loc[dm["label"] == 1, "model_name"]
+        .dropna()
+        .astype(str)
+        .unique()
+    )
+
+    if audit_m["matches_reference_sha256"] and len(models) != N_LOGO_FOLDS:
+        raise ValueError("Expected 55 MLAAD synthesis systems.")
 
     dm = dm.loc[dm["label"] == 0].copy()
     dg = dg.loc[dg["label"] == 0].copy()
@@ -226,6 +338,13 @@ def load_genuine_features(
         f"Balanced control set: {len(df):,} genuine recordings"
     )
 
+    if return_audit:
+        return df, len(dm), {
+            "mlaad_mailabs": audit_m,
+            "ggmddc": audit_g,
+            "mlaad_synthesis_systems": models,
+        }
+
     return df, len(dm)
 
 
@@ -276,7 +395,7 @@ def _validate_control(df):
     return counts
 
 
-def read_logo_auc(path):
+def read_logo_auc(path, *, expected_systems=None, strict=False):
 
     data = pd.read_csv(path)
 
@@ -293,6 +412,8 @@ def read_logo_auc(path):
             .astype(str)
             .str.upper() == "LOGO"
         ].copy()
+
+    data["family"] = data["family"].replace({"IF": "PR"})
 
     if set(data["family"].unique()) != set(FAMILY_DIMS):
 
@@ -322,7 +443,10 @@ def read_logo_auc(path):
             dtype=float
         )
 
-        if not np.all(np.isfinite(matrix)):
+        if (
+            not np.all(np.isfinite(matrix))
+            or np.any((matrix < 0) | (matrix > 1))
+        ):
 
             raise ValueError(
                 "Missing seed-level LOGO AUC values."
@@ -331,6 +455,9 @@ def read_logo_auc(path):
         data["logo_auc"] = matrix.mean(axis=1)
 
     else:
+
+        if strict and "held_out" in data:
+            raise ValueError("Missing seed-level LOGO AUC values.")
 
         for col in (
             "auc_rf",
@@ -369,6 +496,9 @@ def read_logo_auc(path):
 
     if "held_out" in data:
 
+        if data["held_out"].isna().any():
+            raise ValueError("Missing held-out system identifiers.")
+
         if data[
             ["family", "held_out"]
         ].duplicated().any():
@@ -400,6 +530,12 @@ def read_logo_auc(path):
                 "LOGO systems differ across descriptor families."
             )
 
+        if expected_systems is not None and any(
+            set(map(str, group)) != set(expected_systems)
+            for group in systems
+        ):
+            raise ValueError("LOGO systems do not match the MLAAD table.")
+
     else:
 
         if data["family"].duplicated().any():
@@ -407,6 +543,9 @@ def read_logo_auc(path):
             raise ValueError(
                 "Missing held-out system identifiers in LOGO results."
             )
+
+        if strict and "n_held_out" not in data:
+            raise ValueError("LOGO summary must document the held-out count.")
 
         if (
             "n_held_out" in data
@@ -499,7 +638,9 @@ def run_provenance_control(
     df,
     families,
     output_dir,
-    logo_results_path=None
+    logo_results_path=None,
+    *,
+    logo_values=None
 ):
     _seed(SEED)
 
@@ -515,6 +656,11 @@ def run_provenance_control(
     tables_dir.mkdir(
         parents=True,
         exist_ok=True
+    )
+
+    df[["filepath", "language", "corpus"]].to_csv(
+        tables_dir / "provenance_recording_manifest.csv",
+        index=False
     )
 
     counts.rename(columns={
@@ -645,10 +791,11 @@ def run_provenance_control(
         ascending=False
     )
 
-    if logo_results_path is not None:
+    if logo_values is not None or logo_results_path is not None:
 
-        logo = read_logo_auc(
-            logo_results_path
+        logo = (
+            logo_values if logo_values is not None
+            else read_logo_auc(logo_results_path)
         )
 
         result = result.merge(
@@ -703,26 +850,144 @@ def run_provenance_control(
     return result
 
 
-def main():
+def _logo_audit(path, source_sha256, allow_unverified):
+    path = Path(path)
+    root = path.parent.parent if path.parent.name == "tables" else path.parent
+    linked = False
 
+    for name in (
+        "run_manifest_mlaad.json",
+        "run_manifest.json",
+        "RUN_COMPLETE.json",
+        "RUN_COMPLETE_FINAL_CORRECTED.json",
+    ):
+        manifest = root / name
+
+        if not manifest.is_file():
+            continue
+
+        meta = json.loads(manifest.read_text(encoding="utf-8"))
+        recorded = (
+            meta.get("feature_table_sha256")
+            or meta.get("input_sha256")
+            or meta.get("input_sha")
+        )
+
+        if recorded == source_sha256:
+            linked = True
+            break
+
+    if not linked:
+        message = "LOGO results cannot be linked to the supplied MLAAD feature table."
+
+        if not allow_unverified:
+            raise ValueError(message)
+
+        warnings.warn(message)
+
+    return {
+        "sha256": _sha256_file(path),
+        "linked_to_mlaad_feature_table": linked,
+    }
+
+
+def _bind_output_directory(out, audit):
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "run_manifest_provenance.json"
+    root = Path(__file__).resolve().parent
+
+    files = [
+        Path(__file__).resolve(),
+        root / "src" / "common.py",
+        root / "src" / "features.py",
+        root / "src" / "classifiers.py",
+        root / "src" / "stats_geometry.py",
+        root / "src" / "sq_pipeline.py",
+    ]
+
+    versions = {"python": sys.version.split()[0]}
+
+    for package in (
+        "numpy", "pandas", "scipy", "scikit-learn",
+        "statsmodels", "shap", "librosa", "soundfile",
+    ):
+        try:
+            versions[package] = version(package)
+        except PackageNotFoundError:
+            versions[package] = None
+
+    identity = {
+        "analysis_version": "provenance_v61",
+        "inputs": audit,
+        "code_sha256": {
+            str(p.relative_to(root)): _sha256_file(p)
+            for p in files
+        },
+        "runtime_versions": versions,
+    }
+
+    if path.is_file():
+        previous = json.loads(path.read_text(encoding="utf-8"))
+
+        if previous != identity:
+            raise ValueError(
+                "Provenance inputs, code or runtime have changed. "
+                "Use a new output directory."
+            )
+
+        return
+
+    tables = out / "tables"
+
+    if tables.is_dir() and any(p.is_file() for p in tables.rglob("*")):
+        raise ValueError(
+            "Unverified existing provenance outputs. Use a new output directory."
+        )
+
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps(identity, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8"
+    )
+    tmp.replace(path)
+
+
+def main():
     args = parse_args()
 
-    data, n_per_corpus = load_genuine_features(
+    data, n_per_corpus, audit = load_genuine_features(
         args.mailabs_features,
-        args.ggmddc_features
+        args.ggmddc_features,
+        allow_unverified=args.allow_unverified_inputs,
+        return_audit=True
     )
 
     families = _feature_families(data)
 
-    print(
-        f"Recordings per genuine corpus: {n_per_corpus:,}"
-    )
+    logo = None
+
+    if args.logo_results is not None:
+        audit["logo_results"] = _logo_audit(
+            args.logo_results,
+            audit["mlaad_mailabs"]["sha256"],
+            args.allow_unverified_inputs
+        )
+
+        logo = read_logo_auc(
+            args.logo_results,
+            expected_systems=audit["mlaad_synthesis_systems"],
+            strict=not args.allow_unverified_inputs
+        )
+
+    _bind_output_directory(args.output_dir.expanduser(), audit)
+
+    print(f"Recordings per genuine corpus: {n_per_corpus:,}")
 
     run_provenance_control(
         data,
         families,
         args.output_dir,
-        logo_results_path=args.logo_results
+        logo_values=logo
     )
 
 

@@ -1,8 +1,9 @@
-
 import argparse
 import hashlib
 import json
 import pickle
+import sys
+from importlib.metadata import PackageNotFoundError, version
 from collections import defaultdict
 from pathlib import Path
 
@@ -70,7 +71,15 @@ EXPECTED_SYSTEMS = 55
 EXPECTED_CROSSLINGUAL_SYSTEMS = 6
 EXPECTED_CROSSLINGUAL_RECORDINGS = 34652
 
-EXTRACTION_VERSION = "mlaad_features_155_v1"
+REFERENCE_FEATURE_FILENAME = "features_mlaad_corrected_v6_1.pkl"
+REFERENCE_FEATURE_SHA256 = (
+    "18050ae10dfe0aef7df56c417e8ea581"
+    "b6709aa92d1b8b21a1c8709f5b2f6caf"
+)
+REFERENCE_SHAPE = (98792, 163)
+EXTRACTION_VERSION = "mlaad_features_155_v61"
+REEXTRACTED_FILENAME = "features_mlaad_v61_reextracted.pkl"
+ANALYSIS_VERSION = "mlaad_analysis_v61"
 
 
 def parse_args():
@@ -108,6 +117,12 @@ def parse_args():
     parser.add_argument(
         "--allow-different-subset",
         action="store_true"
+    )
+
+    parser.add_argument(
+        "--allow-unverified-features",
+        action="store_true",
+        help="Allow feature tables not matching the reference SHA-256."
     )
 
     return parser.parse_args()
@@ -421,6 +436,9 @@ def _selection_key(items):
 
     data = {
         "version": EXTRACTION_VERSION,
+        "extractor_sha256": _sha256_file(
+            Path(__file__).resolve().parent / "src" / "features.py"
+        ),
         "items": items,
     }
 
@@ -445,7 +463,7 @@ def extract_features(
         exist_ok=True
     )
 
-    feat_file = out / "features_mlaad.pkl"
+    feat_file = out / REEXTRACTED_FILENAME
 
     if feat_file.exists():
 
@@ -456,7 +474,7 @@ def extract_features(
     ckpt_file = (
         out
         / "checkpoints"
-        / "extraction_mlaad_v1.pkl"
+        / "extraction_mlaad_v61.pkl"
     )
 
     ckpt_file.parent.mkdir(
@@ -570,6 +588,12 @@ def validate_features(
     df,
     strict=True
 ):
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("Expected a pandas DataFrame.")
+
+    if not df.columns.is_unique:
+        raise ValueError("Duplicate column names in feature table.")
+
     if not set(
         META_COLUMNS
     ).issubset(df.columns):
@@ -748,7 +772,8 @@ def write_reproducibility_files(
     df,
     output_dir,
     feature_path,
-    observed
+    observed,
+    feature_sha256
 ):
     out = Path(output_dir)
 
@@ -772,7 +797,7 @@ def write_reproducibility_files(
     ).open("w", encoding="utf-8") as f:
 
         f.write(
-            f"{_sha256_file(feature_path)}  "
+            f"{feature_sha256}  "
             f"{Path(feature_path).name}\n"
         )
 
@@ -878,65 +903,181 @@ def write_reproducibility_files(
     )
 
 
-def run(args):
+def _check_feature_table(path, allow_unverified=False):
+    path = Path(path)
 
+    if not path.is_file():
+        raise FileNotFoundError(path)
+
+    actual = _sha256_file(path)
+    matches_reference = actual == REFERENCE_FEATURE_SHA256
+
+    if not matches_reference:
+        message = (
+            f"Feature table does not match the reference SHA-256: {path}. "
+            f"Expected {REFERENCE_FEATURE_SHA256}; observed {actual}."
+        )
+
+        if not allow_unverified:
+            raise ValueError(message)
+
+        logger.warning(message)
+
+    df = pd.read_pickle(path)
+
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("Expected a pandas DataFrame.")
+
+    if matches_reference and tuple(df.shape) != REFERENCE_SHAPE:
+        raise ValueError(
+            f"Reference table shape mismatch: {df.shape}; "
+            f"expected {REFERENCE_SHAPE}."
+        )
+
+    return df, actual, matches_reference
+
+
+def _runtime_versions():
+    versions = {"python": sys.version.split()[0]}
+
+    for package in (
+        "numpy", "pandas", "scipy", "scikit-learn",
+        "statsmodels", "shap", "librosa", "soundfile"
+    ):
+        try:
+            versions[package] = version(package)
+        except PackageNotFoundError:
+            versions[package] = None
+
+    return versions
+
+
+def _analysis_identity(feature_sha256, matches_reference):
+    root = Path(__file__).resolve().parent
+
+    files = [
+        Path(__file__).resolve(),
+        root / "src" / "common.py",
+        root / "src" / "features.py",
+        root / "src" / "classifiers.py",
+        root / "src" / "stats_geometry.py",
+        root / "src" / "sq_pipeline.py",
+    ]
+
+    return {
+        "analysis_version": ANALYSIS_VERSION,
+        "feature_table_sha256": feature_sha256,
+        "matches_reference_sha256": matches_reference,
+        "code_sha256": {
+            str(path.relative_to(root)): _sha256_file(path)
+            for path in files
+        },
+        "runtime_versions": _runtime_versions(),
+    }
+
+
+def _bind_analysis_directory(out, identity):
+    path = out / "run_manifest_mlaad.json"
+
+    if path.is_file():
+        previous = json.loads(path.read_text(encoding="utf-8"))
+
+        if previous != identity:
+            raise ValueError(
+                "Analysis inputs, code or runtime have changed. "
+                "Use a new output directory."
+            )
+
+        return
+
+    tables = out / "tables"
+    checkpoints = out / "checkpoints"
+
+    has_tables = tables.is_dir() and any(
+        p.is_file() for p in tables.rglob("*")
+    )
+
+    has_analysis_checkpoints = checkpoints.is_dir() and any(
+        p.is_file() and p.name != "extraction_mlaad_v61.pkl"
+        for p in checkpoints.rglob("*")
+    )
+
+    if has_tables or has_analysis_checkpoints:
+        raise ValueError(
+            "Unverified existing analysis outputs. "
+            "Use a new output directory."
+        )
+
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps(identity, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8"
+    )
+    tmp.replace(path)
+
+
+def run(args):
     _seed(SEED)
 
     out = args.output_dir.expanduser()
+    out.mkdir(parents=True, exist_ok=True)
 
-    out.mkdir(
-        parents=True,
-        exist_ok=True
+    allow_unverified = (
+        args.allow_unverified_features
+        or args.allow_different_subset
     )
 
-    cached = out / "features_mlaad.pkl"
+    reference = out / REFERENCE_FEATURE_FILENAME
+    reextracted = out / REEXTRACTED_FILENAME
 
     if args.features is not None:
-
         feature_path = args.features.expanduser()
 
-        if not feature_path.is_file():
-            raise FileNotFoundError(feature_path)
-
-        df = pd.read_pickle(feature_path)
-
-    elif cached.is_file():
-
-        feature_path = cached
-
-        df = pd.read_pickle(feature_path)
-
-    else:
+    elif args.manifest is not None or (
+        args.mlaad_root is not None or args.mailabs_root is not None
+    ):
+        if not allow_unverified:
+            raise ValueError(
+                "Re-extraction requires --allow-unverified-features. "
+                "For article reproduction, provide the reference V6.1 table "
+                "with --features."
+            )
 
         if args.manifest is not None:
-
             items = load_selection_manifest(
                 args.manifest.expanduser()
             )
-
         else:
+            if args.mlaad_root is None or args.mailabs_root is None:
+                raise ValueError("Both corpus roots are required.")
 
-            if (
-                args.mlaad_root is None
-                or args.mailabs_root is None
-            ):
+            items = scan_datasets(args.mlaad_root, args.mailabs_root)
 
-                raise ValueError(
-                    "Provide --features, --manifest, "
-                    "or both corpus roots."
-                )
-
-            items = scan_datasets(
-                args.mlaad_root,
-                args.mailabs_root
+        if reextracted.is_file():
+            raise FileExistsError(
+                f"Existing feature table: {reextracted}. "
+                "Use --features to analyse it or choose a new output directory."
             )
 
-        df = extract_features(
-            items,
-            out
+        extract_features(items, out)
+        feature_path = reextracted
+
+    elif reference.is_file():
+        feature_path = reference
+
+    elif allow_unverified and reextracted.is_file():
+        feature_path = reextracted
+
+    else:
+        raise ValueError(
+            f"Provide --features pointing to {REFERENCE_FEATURE_FILENAME}. "
+            "Re-extraction requires --allow-unverified-features "
+            "and --manifest or both corpus roots."
         )
 
-        feature_path = cached
+    df, feature_sha256, matches_reference = _check_feature_table(
+        feature_path, allow_unverified=allow_unverified
+    )
 
     df = df.reset_index(drop=True)
 
@@ -945,11 +1086,21 @@ def run(args):
         strict=not args.allow_different_subset
     )
 
+    identity = _analysis_identity(feature_sha256, matches_reference)
+    _bind_analysis_directory(out, identity)
+
     write_reproducibility_files(
         df,
         out,
         feature_path,
-        observed
+        observed,
+        feature_sha256
+    )
+
+    cprint(f"Feature table SHA-256: {feature_sha256}")
+    cprint(
+        "Reference feature table: "
+        + ("verified" if matches_reference else "not verified")
     )
 
     cprint(
@@ -1072,3 +1223,4 @@ def run(args):
 if __name__ == "__main__":
 
     run(parse_args())
+
